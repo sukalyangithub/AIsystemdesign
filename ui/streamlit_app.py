@@ -1,0 +1,232 @@
+"""
+DocuMind: Enterprise AI Knowledge Assistant (chat UI).
+
+Run:  uv run streamlit run ui/streamlit_app.py
+
+The UI is deliberately THIN: it only collects input and shows output.
+All the real work happens in app/ (the same code the CLI uses).
+Colours come from .streamlit/config.toml; the few extra styles are in CSS below.
+"""
+
+import base64
+import html
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))  # make "app" importable when Streamlit runs this file
+
+import streamlit as st  # noqa: E402
+from langchain_core.messages import AIMessage, HumanMessage  # noqa: E402
+
+from app.config import get_settings  # noqa: E402
+from app.graph.builder import build_graph  # noqa: E402
+from app.ingestion.loaders import SUPPORTED  # noqa: E402
+from app.ingestion.pipeline import ingest  # noqa: E402
+from app.providers.embeddings import get_embeddings  # noqa: E402
+from app.providers.llm import get_llm  # noqa: E402
+from app.providers.vectorstore import get_vector_store  # noqa: E402
+from app.retrieval.retriever import get_retriever  # noqa: E402
+from ui.architecture import render as render_architecture  # noqa: E402
+
+SAMPLE_DIR = ROOT / "data" / "sample"
+UPLOAD_DIR = ROOT / "storage" / "uploads"
+LOGO = ROOT / "ui" / "assets" / "logo.png"
+GOLD = "#D4A537"
+
+st.set_page_config(page_title="DocuMind · Knowledge Assistant", page_icon=str(LOGO), layout="wide")
+st.logo(str(LOGO), size="large")  # top of the sidebar
+LOGO_B64 = base64.b64encode(LOGO.read_bytes()).decode()  # for the logo next to the title
+settings = get_settings()
+
+st.markdown(
+    f"""
+<style>
+  .app-header   {{ display: flex; align-items: center; gap: 1rem; }}
+  .app-logo     {{ height: 3.6rem; }}
+  .app-title    {{ color: {GOLD}; font-size: 1.6rem; font-weight: 700; margin: 0; }}
+  .app-subtitle {{ color: #B9B6B0; margin: .25rem 0 0 0; }}
+  .user-bubble  {{ background: #33343A; border-radius: 10px; padding: .6rem .9rem;
+                   display: inline-block; }}
+  .meta         {{ color: #9E9B95; font-size: .9rem; margin-top: .4rem; }}
+  .kb-file      {{ font-size: .9rem; margin: .15rem 0; }}
+</style>
+""",
+    unsafe_allow_html=True,
+)
+
+USER_AVATAR = ":material/person:"
+BOT_AVATAR = ":material/smart_toy:"
+
+
+# ---------------------------------------------------------------
+# Build the components ONCE and reuse them across reruns
+# (Streamlit re-runs this whole script on every click).
+# ---------------------------------------------------------------
+@st.cache_resource
+def get_components():
+    vector_store = get_vector_store(settings, get_embeddings(settings))
+    graph = build_graph(get_llm(settings), get_retriever(vector_store, settings.top_k))
+    return vector_store, graph
+
+
+def knowledge_base(vector_store) -> tuple[int, list[str]]:
+    """(number of chunks, sorted list of file names) currently in the vector store."""
+    metadatas = vector_store.get(include=["metadatas"])["metadatas"]
+    return len(metadatas), sorted({m.get("source", "unknown") for m in metadatas if m})
+
+
+def to_history(messages: list[dict]) -> list:
+    """Turn the chat shown on screen into LangChain messages for the LLM."""
+    return [
+        HumanMessage(m["content"]) if m["role"] == "user" else AIMessage(m["content"])
+        for m in messages
+    ]
+
+
+def source_line(i: int, doc) -> str:
+    page = doc.metadata.get("page")
+    where = f" — Page {page + 1}" if isinstance(page, int) else ""
+    return f"[{i}] {doc.metadata.get('source', 'unknown')}{where}"
+
+
+def show_user(content: str) -> None:
+    with st.chat_message("user", avatar=USER_AVATAR):
+        # escape: the user's text is shown as text, never as HTML
+        bubble = f'<div class="user-bubble">{html.escape(content)}</div>'
+        st.markdown(bubble, unsafe_allow_html=True)
+
+
+def show_assistant(content: str, seconds: float | None, documents) -> None:
+    with st.chat_message("assistant", avatar=BOT_AVATAR):
+        st.markdown(content)
+        if seconds is not None:
+            st.markdown(f'<div class="meta">Response time: {seconds:.2f} seconds</div>',
+                        unsafe_allow_html=True)
+        if documents:  # chat and general answers have no sources
+            with st.container(border=True):
+                st.markdown("**Retrieved Sources**")
+                st.markdown("  \n".join(source_line(i, d) for i, d in enumerate(documents, 1)))
+                with st.expander("Show retrieved text"):
+                    for i, doc in enumerate(documents, 1):
+                        st.caption(f"{source_line(i, doc)}\n\n{doc.page_content[:500]}")
+
+
+# ---------------------------------------------------------------
+# Header
+# ---------------------------------------------------------------
+st.markdown(
+    f'<div class="app-header"><img class="app-logo" src="data:image/png;base64,{LOGO_B64}" '
+    'alt="KN logo"><div><div class="app-title">Enterprise AI Knowledge Assistant</div>'
+    '<div class="app-subtitle">DocuMind v0.1 — Basic RAG Application</div></div></div>',
+    unsafe_allow_html=True,
+)
+st.divider()
+
+# No API key → explain how to fix it, and stop.
+key = settings.openai_api_key
+if key is None or not key.get_secret_value().strip():
+    st.error(
+        "**OPENAI_API_KEY is not set.**\n\n"
+        "1. `cp .env.example .env`\n"
+        "2. Paste your key after `OPENAI_API_KEY=` in `.env`\n"
+        "3. Restart: `uv run streamlit run ui/streamlit_app.py`"
+    )
+    st.stop()
+
+vector_store, graph = get_components()
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []  # [{"role", "content", "seconds", "documents"}]
+
+# ---------------------------------------------------------------
+# Sidebar: knowledge base
+# ---------------------------------------------------------------
+with st.sidebar:
+    st.markdown("### Knowledge Base")
+    uploads = st.file_uploader(
+        "Upload documents",
+        type=[s.lstrip(".") for s in SUPPORTED],
+        accept_multiple_files=True,
+        label_visibility="collapsed",
+    )
+
+    if st.button("Process Documents", type="primary", width="stretch"):
+        with st.spinner("Loading, chunking and embedding…"):
+            if uploads:
+                UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+                for upload in uploads:
+                    path = UPLOAD_DIR / Path(upload.name).name  # keep only the file name
+                    path.write_bytes(upload.getvalue())
+                    ingest(path, vector_store, settings)
+            else:  # nothing uploaded → load the sample documents
+                ingest(SAMPLE_DIR, vector_store, settings)
+        st.session_state.processed = True
+        st.rerun()
+
+    if not uploads:
+        st.caption("No files selected? **Process Documents** loads the sample documents.")
+    if st.session_state.pop("processed", False):
+        st.success("✓ Documents processed")
+
+    chunks, files = knowledge_base(vector_store)
+    for name in files:
+        st.markdown(f'<div class="kb-file">📄 {html.escape(name)}</div>', unsafe_allow_html=True)
+    st.metric("Document chunks", chunks)
+
+    if st.button("Clear Conversation", width="stretch"):
+        st.session_state.messages = []
+        st.rerun()
+
+    with st.expander("Settings"):
+        st.caption(f"Model: `{settings.llm_model}`  \nEmbeddings: `{settings.embedding_model}`")
+        st.caption(
+            f"Chunk size {settings.chunk_size} · overlap {settings.chunk_overlap}"
+            f" · top-k {settings.top_k}"
+        )
+        if st.button("🗑️ Clear knowledge base", width="stretch"):
+            vector_store.reset_collection()
+            st.rerun()
+
+# ---------------------------------------------------------------
+# Chat, or the Architecture view
+# ---------------------------------------------------------------
+view = st.radio("View", ["💬 Chat", "🏗️ Architecture"], horizontal=True,
+                label_visibility="collapsed")
+if view == "🏗️ Architecture":
+    render_architecture(settings, graph)  # how the app is built (ui/architecture.py)
+    st.stop()  # don't show the chat below
+
+for message in st.session_state.messages:
+    if message["role"] == "user":
+        show_user(message["content"])
+    else:
+        show_assistant(message["content"], message.get("seconds"), message.get("documents"))
+
+if chunks == 0 and not st.session_state.messages:
+    st.info(
+        "No documents processed yet. You can still chat and ask general questions, "
+        "but to ask about your documents "
+        "click **Process Documents** in the sidebar."
+    )
+
+if question := st.chat_input("Ask anything, or ask about your documents..."):
+    history = to_history(st.session_state.messages)  # the conversation BEFORE this message
+    st.session_state.messages.append({"role": "user", "content": question})
+    show_user(question)
+
+    with st.spinner("Thinking…"):
+        start = time.perf_counter()
+        # START → route → chat  OR  START → route → retrieve → generate
+        result = graph.invoke({"question": question, "history": history})
+        seconds = time.perf_counter() - start
+
+    reply = {
+        "role": "assistant",
+        "content": result["answer"],
+        "seconds": seconds,
+        "documents": result.get("documents"),
+    }
+    st.session_state.messages.append(reply)
+    show_assistant(reply["content"], reply["seconds"], reply["documents"])
